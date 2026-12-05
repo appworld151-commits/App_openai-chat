@@ -6,6 +6,7 @@ from datetime import date
 from typing import Optional
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramUnauthorizedError
 from aiogram.filters import Command, CommandObject
 from aiogram.types import Message, CallbackQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -24,7 +25,7 @@ log = logging.getLogger("app-world-ai")
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = (os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
 ADMIN_IDS = {
     int(value.strip())
     for value in os.getenv("ADMIN_IDS", "").split(",")
@@ -34,7 +35,11 @@ DAILY_LIMIT = int(os.getenv("DAILY_USER_LIMIT", "30"))
 MINUTE_LIMIT = int(os.getenv("MINUTE_USER_LIMIT", "5"))
 MAX_HISTORY = int(os.getenv("MAX_HISTORY_MESSAGES", "16"))
 MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "1800"))
-DB_PATH = os.getenv("DATABASE_PATH", "data/app_world_ai.sqlite3")
+DB_PATH = os.getenv("DATABASE_PATH") or (
+    "/data/app_world_ai.sqlite3"
+    if os.path.isdir("/data")
+    else "data/app_world_ai.sqlite3"
+)
 
 if not BOT_TOKEN:
     raise RuntimeError("TELEGRAM_BOT_TOKEN is missing. Add it to .env")
@@ -349,12 +354,20 @@ async def chat(message: Message):
         await send_long(message, answer)
 
     except Exception as exc:
-        log.exception("AI generation failed: %s", exc)
-        try:
-            await status.edit_text(
+        code = getattr(exc, "code", None)
+        if code == 429:
+            reason = "⚠️ AI ئێستا قەرەباڵغە (سنووری داواکاری). کەمێک بوەستە و دووبارە هەوڵ بدەرەوە."
+        elif code == 404:
+            reason = "⚠️ مۆدێلی AI بەردەست نییە. تکایە بەڕێوەبەر ئاگادار بکەرەوە."
+        else:
+            reason = (
                 "⚠️ کێشەیەک لە پەیوەندی بە AI ڕوویدا. "
                 "تکایە دواتر دووبارە هەوڵ بدەرەوە."
             )
+        # Log only type and code; never the full exception text (may echo secrets).
+        log.error("AI generation failed: %s (code=%s)", type(exc).__name__, code)
+        try:
+            await status.edit_text(reason)
         except Exception:
             await message.answer("⚠️ کێشەیەک ڕوویدا. تکایە دواتر هەوڵ بدەرەوە.")
 
@@ -369,9 +382,20 @@ async def unsupported_message(message: Message):
 
 async def main():
     log.info("Starting App World AI with model %s", GEMINI_MODEL)
-    await bot.delete_webhook(drop_pending_updates=True)
     try:
-        await dp.start_polling(bot)
+        for attempt in range(1, 6):
+            try:
+                await bot.delete_webhook(drop_pending_updates=True)
+                break
+            except TelegramUnauthorizedError:
+                log.error("TELEGRAM_BOT_TOKEN is invalid")
+                raise
+            except Exception as exc:
+                log.error("delete_webhook failed (%s), attempt %d/5", type(exc).__name__, attempt)
+                if attempt == 5:
+                    raise
+                await asyncio.sleep(5 * attempt)
+        await dp.start_polling(bot, handle_signals=True)
     finally:
         db.close()
         await bot.session.close()
