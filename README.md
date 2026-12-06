@@ -156,3 +156,14 @@ python -m app.main
 Use `/data` for SQLite persistence on FadeHost; files outside `/data` may be replaced during deployment. Confirm the provider's current free-tier limits and persistent-storage behavior in its documentation.
 
 Do not put secrets in GitHub or in screenshots. Add them only in the hosting provider's environment-variable settings.
+
+
+## v2 upgrade notes
+
+- **Owner**: Telegram ID `6450069400` is always a super admin (plus any `ADMIN_IDS`). Authorization uses the numeric sender ID only. The owner bypasses *internal* limits; Gemini/OpenAI quotas still apply.
+- **Limits**: separate daily + per-minute limits for text, image, voice and documents. Admin commands: `/limits`, `/setlimit [minute] [text|image|voice|doc] N`, `/userlimit ID CATEGORY N|reset`, `/userinfo ID`, `/ban`, `/unban`, `/stats`, `/users`. Changes persist in SQLite.
+- **Groups**: the bot answers commands, @mentions and replies to it. History is per chat ID. In groups use `/image`, `/edit` (caption on a photo, or reply to a photo), `/search`, `/web`, `/file`, `/askdoc`. With Telegram privacy mode ON, bots only get commands, replies and mentions; to read every message disable it in @BotFather -> `/setprivacy` -> Disable, then remove and re-add the bot.
+- **Education / programming / files**: menu buttons plus `/math /physics /biology /chemistry /language /quiz /flashcards /study /steps /gencode /explaincode /debug /error /file`.
+- **Providers**: Gemini by default; optional OpenAI-compatible fallback (see `.env.example`). Web search needs Gemini (Google Search grounding).
+- **PDF output** uses a bundled DejaVu Sans font (Arabic/Kurdish shaped RTL; no Japanese glyphs). DOCX/PPTX/XLSX carry RTL flags.
+- Tests: `pip install -r requirements-dev.txt && pytest`.
