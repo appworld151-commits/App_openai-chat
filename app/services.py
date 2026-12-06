@@ -1,5 +1,6 @@
 """Blocking AI / document / web helpers. Call them via asyncio.to_thread."""
 import io
+import json
 import ipaddress
 import re
 import shutil
@@ -49,6 +50,43 @@ class AIError(Exception):
 
 class NoImageReturned(AIError):
     pass
+
+
+class QuotaExhausted(AIError):
+    """429 that waiting will not fix (daily quota, or no free-tier quota)."""
+
+
+class RateLimited(AIError):
+    """Temporary 429 that kept happening after the maximum number of retries."""
+
+
+def classify_429(exc) -> tuple[str, float | None]:
+    """Return ("quota" | "temporary", retry_delay_seconds) for a Gemini 429.
+
+    "quota" = exhausted daily quota or a zero limit (free tier has no quota for
+    this model): retrying is pointless. "temporary" = per-minute style limit.
+    """
+    text = str(exc)
+    details = getattr(exc, "details", None)
+    blob = text + " " + (json.dumps(details, default=str) if details else "")
+    delay = None
+    m = re.search(r'"retryDelay"\s*:\s*"([\d.]+)s"', blob) or re.search(
+        r"retry in ([\d.]+)s", blob, re.I)
+    if m:
+        delay = float(m.group(1))
+    low = blob.lower()
+    if ("limit: 0" in low or "perday" in low or "per_day" in low
+            or "daily" in low or ("billing" in low and "plan" in low)):
+        return "quota", delay
+    return "temporary", delay
+
+
+def safe_error_text(exc) -> str:
+    """Error summary for logs with any API key scrubbed."""
+    text = f"{type(exc).__name__} code={getattr(exc, 'code', None)} " + str(exc)
+    text = re.sub(r"AIza[0-9A-Za-z_\-]{20,}", "[REDACTED]", text)
+    text = re.sub(r"(key=)[^&\s'\"]+", r"\1[REDACTED]", text)
+    return text[:600]
 
 
 # ---------------------------------------------------------------- Gemini ---
