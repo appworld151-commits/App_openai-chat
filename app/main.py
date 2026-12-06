@@ -1,81 +1,23 @@
 import asyncio
 import logging
-import os
-import time
 from datetime import date
-from typing import Optional
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import Dispatcher, F
 from aiogram.exceptions import TelegramUnauthorizedError
 from aiogram.filters import Command, CommandObject
 from aiogram.types import Message, CallbackQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from dotenv import load_dotenv
-from google import genai
-from google.genai import types
 
-from .database import Database
+from . import core
+from .core import ADMIN_IDS, GEMINI_MODEL, bot, db, log, state
+from .features import HELP_TEXT, main_menu, router as features_router
 
-load_dotenv()
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO"),
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-)
-log = logging.getLogger("app-world-ai")
-
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = (os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
-ADMIN_IDS = {
-    int(value.strip())
-    for value in os.getenv("ADMIN_IDS", "").split(",")
-    if value.strip().isdigit()
-}
-DAILY_LIMIT = int(os.getenv("DAILY_USER_LIMIT", "30"))
-MINUTE_LIMIT = int(os.getenv("MINUTE_USER_LIMIT", "5"))
-MAX_HISTORY = int(os.getenv("MAX_HISTORY_MESSAGES", "16"))
-MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "1800"))
-DB_PATH = os.getenv("DATABASE_PATH") or (
-    "/data/app_world_ai.sqlite3"
-    if os.path.isdir("/data")
-    else "data/app_world_ai.sqlite3"
-)
-
-if not BOT_TOKEN:
-    raise RuntimeError("TELEGRAM_BOT_TOKEN is missing. Add it to .env")
-if not GEMINI_API_KEY:
-    raise RuntimeError("GEMINI_API_KEY is missing. Add it to .env")
-if not ADMIN_IDS:
-    raise RuntimeError("ADMIN_IDS is missing. Add your numeric Telegram user ID to .env")
-
-bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
-db = Database(DB_PATH)
-ai = genai.Client(api_key=GEMINI_API_KEY)
-
-SYSTEM_INSTRUCTION = """
-You are App World AI, a capable, respectful, multilingual AI assistant.
-Automatically answer in the language used by the user. Support Kurdish Sorani,
-Kurmanji, Arabic, English, Japanese and other languages.
-Be accurate, clear and helpful. Explain educational questions step by step.
-For coding, provide safe, runnable examples and explain important parts.
-If you are uncertain, say so. Never claim to have browsed the web or performed
-an external action unless that capability was actually used.
-Use readable plain text. Do not output Telegram HTML tags.
-"""
+dp.include_router(features_router)  # registered last-resort handlers (chat, media)
 
 
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
-
-
-def main_menu():
-    kb = InlineKeyboardBuilder()
-    kb.button(text="💬 New conversation", callback_data="new_chat")
-    kb.button(text="📊 My usage", callback_data="my_usage")
-    kb.button(text="ℹ️ Help", callback_data="help")
-    kb.adjust(1)
-    return kb.as_markup()
 
 
 def admin_menu():
@@ -85,13 +27,6 @@ def admin_menu():
     kb.button(text="📣 Admin commands", callback_data="admin_commands")
     kb.adjust(1)
     return kb.as_markup()
-
-
-async def send_long(message: Message, text: str):
-    # Telegram text messages have a 4096-character limit.
-    chunks = [text[i:i + 3900] for i in range(0, len(text), 3900)] or [""]
-    for chunk in chunks:
-        await message.answer(chunk)
 
 
 @dp.message(Command("start"))
@@ -105,6 +40,9 @@ async def start(message: Message):
         "🌍 زمانەکان بە شێوەی خۆکار دەناسمەوە.\n"
         "🧠 مێژووی گفتوگۆکەت بۆ هەر بەکارهێنەرێک جیاوازە.\n\n"
         "فەرمانەکان:\n"
+        "/menu — مێنیو\n"
+        "/image — دروستکردنی وێنە\n"
+        "/edit — دەستکاریکردنی وێنە\n"
         "/new — گفتوگۆی نوێ\n"
         "/usage — بەکارهێنانی ئەمڕۆ\n"
         "/help — یارمەتی",
@@ -114,19 +52,13 @@ async def start(message: Message):
 
 @dp.message(Command("help"))
 async def help_command(message: Message):
-    await message.answer(
-        "🤖 App World AI Help\n\n"
-        "تەنها پرسیارەکەت بنووسە و بنێرە.\n\n"
-        "/new — پاککردنەوەی مێژووی چات\n"
-        "/usage — بینینی بەکارهێنان\n"
-        "/help — ئەم ڕێنماییە\n\n"
-        "تێبینی: بۆتەکە AI ـە و هەندێک وەڵام پێویستی بە پشتڕاستکردنەوە هەیە."
-    )
+    await message.answer(HELP_TEXT)
 
 
 @dp.message(Command("new"))
 async def new_chat(message: Message):
     db.clear_history(message.from_user.id)
+    db.set_state(message.from_user.id, mode="chat", pending_file_id=None)
     await message.answer("🆕 گفتوگۆی نوێ دەستی پێکرد. پرسیارێکی نوێ بنووسە.")
 
 
@@ -135,14 +67,16 @@ async def usage(message: Message):
     user_id = message.from_user.id
     used = db.daily_usage(user_id, date.today().isoformat())
     await message.answer(
-        f"📊 بەکارهێنانی ئەمڕۆت: {used}/{DAILY_LIMIT} داواکاری\n"
-        f"سنووری خێرایی: {MINUTE_LIMIT} داواکاری لە خولەکێکدا."
+        f"📊 بەکارهێنانی ئەمڕۆت: {used}/{state.daily_limit} داواکاری\n"
+        f"🎨 وێنەی ئەمڕۆ: {db.feature_usage(user_id, date.today().isoformat(), 'image')}/{core.IMAGE_DAILY_LIMIT}\n"
+        f"سنووری خێرایی: {core.MINUTE_LIMIT} داواکاری لە خولەکێکدا."
     )
 
 
 @dp.callback_query(F.data == "new_chat")
 async def callback_new_chat(callback: CallbackQuery):
     db.clear_history(callback.from_user.id)
+    db.set_state(callback.from_user.id, mode="chat", pending_file_id=None)
     await callback.message.answer("🆕 گفتوگۆی نوێ دەستی پێکرد.")
     await callback.answer()
 
@@ -150,15 +84,13 @@ async def callback_new_chat(callback: CallbackQuery):
 @dp.callback_query(F.data == "my_usage")
 async def callback_usage(callback: CallbackQuery):
     used = db.daily_usage(callback.from_user.id, date.today().isoformat())
-    await callback.message.answer(f"📊 بەکارهێنانی ئەمڕۆت: {used}/{DAILY_LIMIT}")
+    await callback.message.answer(f"📊 بەکارهێنانی ئەمڕۆت: {used}/{state.daily_limit}")
     await callback.answer()
 
 
 @dp.callback_query(F.data == "help")
 async def callback_help(callback: CallbackQuery):
-    await callback.message.answer(
-        "پرسیارەکەت بنووسە بۆ دەستپێکردنی گفتوگۆ. /new بۆ چاتی نوێ."
-    )
+    await callback.message.answer(HELP_TEXT)
     await callback.answer()
 
 
@@ -266,7 +198,6 @@ async def unban_user(message: Message, command: CommandObject):
 
 @dp.message(Command("setlimit"))
 async def set_limit(message: Message, command: CommandObject):
-    global DAILY_LIMIT
     if not admin_only(message):
         return
     if not command.args or not command.args.strip().isdigit():
@@ -276,108 +207,8 @@ async def set_limit(message: Message, command: CommandObject):
     if value < 1 or value > 1000:
         await message.answer("سنوور دەبێت لە 1 تا 1000 بێت.")
         return
-    DAILY_LIMIT = value
-    await message.answer(f"✅ سنووری ڕۆژانە بوو بە {DAILY_LIMIT}.")
-
-
-async def generate_answer(user_id: int, question: str) -> str:
-    history = db.get_history(user_id, MAX_HISTORY)
-    contents = []
-    for row in history:
-        role = "user" if row["role"] == "user" else "model"
-        contents.append(
-            types.Content(
-                role=role,
-                parts=[types.Part.from_text(text=row["content"])],
-            )
-        )
-    contents.append(
-        types.Content(
-            role="user",
-            parts=[types.Part.from_text(text=question)],
-        )
-    )
-
-    response = await asyncio.to_thread(
-        ai.models.generate_content,
-        model=GEMINI_MODEL,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            temperature=0.7,
-            max_output_tokens=MAX_OUTPUT_TOKENS,
-        ),
-    )
-    return (response.text or "").strip()
-
-
-@dp.message(F.text)
-async def chat(message: Message):
-    user = message.from_user
-    user_id = user.id
-    question = message.text.strip()
-
-    if not question or question.startswith("/"):
-        return
-
-    db.upsert_user(user_id, user.username, user.full_name)
-
-    if db.is_banned(user_id):
-        await message.answer("⛔ ئەم هەژمارە لە بەکارهێنانی بۆتەکە ڕاگیراوە.")
-        return
-
-    now = time.monotonic()
-    if not db.check_minute_limit(user_id, now, MINUTE_LIMIT):
-        await message.answer("⏳ داواکارییەکانت زۆرن. تکایە کەمێک چاوەڕێ بکە.")
-        return
-
-    today = date.today().isoformat()
-    if db.daily_usage(user_id, today) >= DAILY_LIMIT:
-        await message.answer(
-            f"📌 سنووری ڕۆژانەی {DAILY_LIMIT} داواکاری تەواو بووە. "
-            "سبەی دووبارە هەوڵ بدەرەوە."
-        )
-        return
-
-    status = await message.answer("🤔 App World AI بیر دەکاتەوە...")
-
-    try:
-        answer = await generate_answer(user_id, question)
-        if not answer:
-            answer = "ببورە، وەڵامێکم بۆ ئەم پرسیارە نەدۆزییەوە."
-
-        db.add_message(user_id, "user", question)
-        db.add_message(user_id, "model", answer)
-        db.increment_usage(user_id, today)
-
-        await status.delete()
-        await send_long(message, answer)
-
-    except Exception as exc:
-        code = getattr(exc, "code", None)
-        if code == 429:
-            reason = "⚠️ AI ئێستا قەرەباڵغە (سنووری داواکاری). کەمێک بوەستە و دووبارە هەوڵ بدەرەوە."
-        elif code == 404:
-            reason = "⚠️ مۆدێلی AI بەردەست نییە. تکایە بەڕێوەبەر ئاگادار بکەرەوە."
-        else:
-            reason = (
-                "⚠️ کێشەیەک لە پەیوەندی بە AI ڕوویدا. "
-                "تکایە دواتر دووبارە هەوڵ بدەرەوە."
-            )
-        # Log only type and code; never the full exception text (may echo secrets).
-        log.error("AI generation failed: %s (code=%s)", type(exc).__name__, code)
-        try:
-            await status.edit_text(reason)
-        except Exception:
-            await message.answer("⚠️ کێشەیەک ڕوویدا. تکایە دواتر هەوڵ بدەرەوە.")
-
-
-@dp.message()
-async def unsupported_message(message: Message):
-    await message.answer(
-        "لە ئێستادا تکایە پرسیارەکەت بە دەق بنێرە. "
-        "پشتگیری وێنە و فایل لە وەشانی داهاتوودا زیاد دەکرێت."
-    )
+    state.daily_limit = value
+    await message.answer(f"✅ سنووری ڕۆژانە بوو بە {state.daily_limit}.")
 
 
 async def main():
