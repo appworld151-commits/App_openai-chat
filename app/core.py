@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 from google import genai
 
 from .database import Database
+from .providers import OpenAICompat
 from .services import AIServices
 
 load_dotenv()
@@ -31,11 +32,14 @@ GEMINI_IMAGE_MODEL = (os.getenv("IMAGE_MODEL") or os.getenv("GEMINI_IMAGE_MODEL"
 GEMINI_TTS_MODEL = (os.getenv("GEMINI_TTS_MODEL") or "gemini-2.5-flash-preview-tts").strip()
 GEMINI_TTS_VOICE = (os.getenv("GEMINI_TTS_VOICE") or "Kore").strip()
 GEMINI_SEARCH_MODEL = (os.getenv("GEMINI_SEARCH_MODEL") or GEMINI_MODEL).strip()
+# Primary owner / super administrator. Authorization is ALWAYS by numeric
+# Telegram sender ID, never by username or display name.
+OWNER_ID = 6450069400
 ADMIN_IDS = {
     int(value.strip())
-    for value in os.getenv("ADMIN_IDS", "").split(",")
+    for value in os.getenv("ADMIN_IDS", str(OWNER_ID)).replace(";", ",").split(",")
     if value.strip().isdigit()
-}
+} | {OWNER_ID}
 MINUTE_LIMIT = _int("MINUTE_USER_LIMIT", 5)
 IMAGE_DAILY_LIMIT = _int("IMAGE_DAILY_LIMIT", 5)
 IMAGE_MAX_RETRIES = max(0, _int("IMAGE_MAX_RETRIES", 3))
@@ -55,9 +59,41 @@ DB_PATH = os.getenv("DATABASE_PATH") or (
 )
 
 
+CATEGORIES = ("text", "image", "voice", "doc")
+DEFAULT_DAILY = {
+    "text": _int("DAILY_USER_LIMIT", 30),
+    "image": IMAGE_DAILY_LIMIT,
+    "voice": _int("VOICE_DAILY_LIMIT", 15),
+    "doc": _int("DOC_DAILY_LIMIT", 10),
+}
+DEFAULT_MINUTE = {
+    "text": MINUTE_LIMIT,
+    "image": _int("IMAGE_MINUTE_LIMIT", 2),
+    "voice": _int("VOICE_MINUTE_LIMIT", 3),
+    "doc": _int("DOC_MINUTE_LIMIT", 3),
+}
+BOT_USERNAME = ""  # filled at startup from getMe
+BOT_ID = 0
+
+
 class RuntimeState:
-    """Mutable settings changed by admins at runtime (/setlimit)."""
-    daily_limit = _int("DAILY_USER_LIMIT", 30)
+    """Limits for regular users. Env values are defaults; admin changes
+    (/setlimit) are stored in SQLite and survive restarts."""
+
+    def __init__(self):
+        self.daily = dict(DEFAULT_DAILY)
+        self.minute = dict(DEFAULT_MINUTE)
+
+    def load(self, database):
+        for cat in CATEGORIES:
+            for kind, store in (("daily", self.daily), ("minute", self.minute)):
+                val = database.get_setting(f"limit_{kind}_{cat}")
+                if val is not None and val.lstrip("-").isdigit():
+                    store[cat] = int(val)
+
+    @property
+    def daily_limit(self):  # backwards compatible name (text limit)
+        return self.daily["text"]
 
 
 state = RuntimeState()
@@ -66,11 +102,10 @@ if not BOT_TOKEN:
     raise RuntimeError("TELEGRAM_BOT_TOKEN is missing. Add it to .env")
 if not GEMINI_API_KEY:
     raise RuntimeError("GEMINI_API_KEY is missing. Add it to .env")
-if not ADMIN_IDS:
-    raise RuntimeError("ADMIN_IDS is missing. Add your numeric Telegram user ID to .env")
 
 bot = Bot(token=BOT_TOKEN)
 db = Database(DB_PATH)
+state.load(db)
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
 services = AIServices(
     client=ai_client,
@@ -80,4 +115,19 @@ services = AIServices(
     tts_voice=GEMINI_TTS_VOICE,
     search_model=GEMINI_SEARCH_MODEL,
     max_output_tokens=MAX_OUTPUT_TOKENS,
+    alt=OpenAICompat(
+        api_key=os.getenv("OPENAI_API_KEY", "").strip(),
+        base_url=os.getenv("OPENAI_BASE_URL", "").strip(),
+        text_model=os.getenv("OPENAI_TEXT_MODEL", "").strip(),
+        image_model=os.getenv("OPENAI_IMAGE_MODEL", "").strip(),
+        stt_model=os.getenv("OPENAI_STT_MODEL", "").strip(),
+        tts_model=os.getenv("OPENAI_TTS_MODEL", "").strip(),
+        tts_voice=(os.getenv("OPENAI_TTS_VOICE") or "alloy").strip(),
+        max_output_tokens=MAX_OUTPUT_TOKENS,
+    ),
+    prefs={
+        cap: (os.getenv(f"{cap.upper()}_PROVIDER") or "gemini").strip().lower()
+        for cap in ("text", "image", "edit", "audio")
+    },
+    text_retries=max(0, _int("TEXT_MAX_RETRIES", 2)),
 )

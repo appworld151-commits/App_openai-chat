@@ -57,6 +57,16 @@ class Database:
                     count INTEGER DEFAULT 0,
                     PRIMARY KEY(user_id, day, feature)
                 );
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS user_limits (
+                    user_id INTEGER NOT NULL,
+                    category TEXT NOT NULL,
+                    daily INTEGER NOT NULL,
+                    PRIMARY KEY(user_id, category)
+                );
             """)
             self.conn.commit()
         self.minute_requests = {}
@@ -223,6 +233,77 @@ class Database:
                 (user_id, day, feature),
             )
             self.conn.commit()
+
+    # ---- runtime settings (limits changed by admins survive restarts)
+    def get_setting(self, key, default=None):
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            return row["value"] if row else default
+
+    def set_setting(self, key, value):
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, str(value)))
+            self.conn.commit()
+
+    # ---- per-user limit overrides
+    def get_user_limit(self, user_id, category):
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT daily FROM user_limits WHERE user_id=? AND category=?",
+                (user_id, category)).fetchone()
+            return row["daily"] if row else None
+
+    def set_user_limit(self, user_id, category, daily):
+        with self.lock:
+            if daily is None:
+                self.conn.execute(
+                    "DELETE FROM user_limits WHERE user_id=? AND category=?",
+                    (user_id, category))
+            else:
+                self.conn.execute(
+                    "INSERT INTO user_limits(user_id, category, daily) VALUES (?,?,?) "
+                    "ON CONFLICT(user_id, category) DO UPDATE SET daily=excluded.daily",
+                    (user_id, category, int(daily)))
+            self.conn.commit()
+
+    def user_limits(self, user_id):
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT category, daily FROM user_limits WHERE user_id=?",
+                (user_id,)).fetchall()
+            return {r["category"]: r["daily"] for r in rows}
+
+    # ---- statistics
+    def feature_totals(self, day=None):
+        """Usage per feature: for one day, or all time when day is None."""
+        with self.lock:
+            if day:
+                rows = self.conn.execute(
+                    "SELECT feature, SUM(count) n FROM feature_usage WHERE day=? "
+                    "GROUP BY feature", (day,)).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT feature, SUM(count) n FROM feature_usage "
+                    "GROUP BY feature").fetchall()
+            return {r["feature"]: r["n"] or 0 for r in rows}
+
+    def user_features_today(self, user_id, day):
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT feature, count FROM feature_usage WHERE user_id=? AND day=?",
+                (user_id, day)).fetchall()
+            return {r["feature"]: r["count"] for r in rows}
+
+    def get_user(self, user_id):
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT user_id, username, name, first_seen, banned FROM users "
+                "WHERE user_id=?", (user_id,)).fetchone()
+            return dict(row) if row else None
 
     def close(self):
         with self.lock:
