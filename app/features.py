@@ -1,6 +1,8 @@
 """Menu, settings, AI chat/image/edit/voice/document/web handlers."""
 import asyncio
+import contextlib
 import io
+import random
 import time
 from datetime import date
 
@@ -13,7 +15,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from . import core
 from .core import bot, db, log, services, state
 from .services import (
-    AIError, NoImageReturned, SUPPORTED_DESC, UNTRUSTED_NOTE, URL_RE,
+    AIError, NoImageReturned, QuotaExhausted, RateLimited, classify_429, safe_error_text, SUPPORTED_DESC, UNTRUSTED_NOTE, URL_RE,
     extract_document, fetch_page,
 )
 
@@ -99,6 +101,13 @@ def friendly_error(exc: Exception, feature: str = "") -> str:
     name = type(exc).__name__
     if isinstance(exc, NoImageReturned):
         return "⚠️ مۆدێلەکە وێنەی نەگەڕاندەوە (لەوانەیە داواکارییەکە ڕێگەپێنەدراو بێت). وەسفێکی جیاواز تاقی بکەرەوە."
+    if isinstance(exc, QuotaExhausted):
+        return ("⚠️ سنووری بەکارهێنانی دروستکردنی وێنە (کوتا) ئەمڕۆ تەواو بووە. "
+                "چات و تێکستی ئاسایی کار دەکات؛ دواتر دووبارە هەوڵ بدەرەوە.\n"
+                "Image generation quota is used up for now. Text chat still works; please try again later.")
+    if isinstance(exc, RateLimited):
+        return ("⚠️ خزمەتگوزاری وێنە ئێستا زۆر قەرەباڵغە. چەند خولەکێک بوەستە و دووبارە هەوڵ بدەرەوە.\n"
+                "Image service is busy right now. Please try again in a few minutes.")
     if isinstance(exc, AIError):
         return "⚠️ " + {
             "unsupported file type": f"جۆری فایل پشتگیری ناکرێت. جۆرە پشتگیرکراوەکان: {SUPPORTED_DESC}.",
@@ -166,9 +175,12 @@ async def run_task(message: Message, feature: str, action: str, work):
     uid = message.from_user.id
     _busy.add(uid)
     try:
-        async with _sem:
+        # image work is limited by its own semaphore (image_call), so queued
+        # image requests never occupy the slots text chat needs
+        is_img = feature in ("image", "edit")
+        async with (contextlib.nullcontext() if is_img else _sem):
             async with ChatActionSender(bot=bot, chat_id=message.chat.id, action=action):
-                await asyncio.wait_for(work(), timeout=180)
+                await asyncio.wait_for(work(), timeout=300 if is_img else 180)
     except Exception as exc:
         try:
             await message.answer(friendly_error(exc, feature))
@@ -232,10 +244,45 @@ async def send_speech(message: Message, text: str):
         await message.answer("ℹ️ نەتوانرا وەڵامەکە بکرێت بە دەنگ؛ وەڵامی دەقی لە سەرەوەیە.")
 
 
+_img_sem = asyncio.Semaphore(core.IMAGE_CONCURRENCY)
+_img_blocked_until = 0.0
+
+
+async def image_call(fn, *args):
+    """Run a Gemini image call with: one-at-a-time limiting, limited exponential
+    backoff for temporary 429s, and a cooldown after exhausted quota."""
+    global _img_blocked_until
+    now = time.monotonic()
+    if now < _img_blocked_until:
+        raise QuotaExhausted("cooldown")
+    async with _img_sem:
+        if time.monotonic() < _img_blocked_until:
+            raise QuotaExhausted("cooldown")
+        for attempt in range(core.IMAGE_MAX_RETRIES + 1):
+            try:
+                return await asyncio.to_thread(fn, *args)
+            except Exception as exc:
+                if getattr(exc, "code", None) != 429:
+                    raise
+                kind, hint = classify_429(exc)
+                log.warning("image 429 model=%s kind=%s attempt=%d/%d retry_hint=%s | %s",
+                            core.GEMINI_IMAGE_MODEL, kind, attempt + 1,
+                            core.IMAGE_MAX_RETRIES + 1, hint, safe_error_text(exc))
+                if kind == "quota" or (hint and hint > core.IMAGE_MAX_DELAY):
+                    _img_blocked_until = time.monotonic() + core.IMAGE_QUOTA_COOLDOWN
+                    raise QuotaExhausted(kind) from exc
+                if attempt >= core.IMAGE_MAX_RETRIES:
+                    raise RateLimited("max retries") from exc
+                delay = min(core.IMAGE_MAX_DELAY,
+                            max(hint or 0, core.IMAGE_BASE_DELAY * 2 ** attempt))
+                delay += random.uniform(0, 1)
+                await asyncio.sleep(delay)
+
+
 async def do_image(message: Message, prompt: str):
     uid = message.from_user.id
     db.set_state(uid, mode="chat")
-    data, mime, caption = await asyncio.to_thread(services.generate_image, prompt)
+    data, mime, caption = await image_call(services.generate_image, prompt)
     _count(uid, "image")
     await message.answer_photo(BufferedInputFile(data, "image.png"),
                                caption=(caption[:900] or None))
@@ -244,7 +291,7 @@ async def do_image(message: Message, prompt: str):
 async def do_edit(message: Message, file_id: str, instruction: str, size: int | None = None):
     uid = message.from_user.id
     src = await download(file_id, size)
-    data, mime, caption = await asyncio.to_thread(services.edit_image, src, "image/jpeg", instruction)
+    data, mime, caption = await image_call(services.edit_image, src, "image/jpeg", instruction)
     db.set_state(uid, mode="chat", pending_file_id=None)
     _count(uid, "image")
     await message.answer_photo(BufferedInputFile(data, "edited.png"),
