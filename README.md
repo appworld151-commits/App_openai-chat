@@ -15,6 +15,17 @@ A multilingual Telegram AI assistant powered by Google Gemini, built with Python
 - Per-minute and daily request limits
 - Secrets stored in environment variables, not source code
 
+## New in this version
+
+- `/menu` inline menu: AI Chat, Generate Image, Edit Image, Voice Assistant, Read Documents, Read Website, Settings, Help
+- `/image <description>` and `/edit` (photo + instructions) via `GEMINI_IMAGE_MODEL`
+- Voice messages: transcription via Gemini, spoken replies via Gemini TTS (OGG voice if `ffmpeg` exists on the host, otherwise a WAV file)
+- Documents: PDF, DOCX, TXT/MD/CSV/JSON/HTML/code; ask questions about the last uploaded file
+- Web: `/web <url>` summary (public sites only, SSRF-guarded), `/search <query>` with Google Search sources
+- Settings: reply language (auto / Sorani / Kurmanji / Arabic / English) and spoken replies on/off
+- Limits: daily + per-minute (existing) plus `IMAGE_DAILY_LIMIT`; one heavy task per user at a time
+- On Railway, mount a volume at `/data` so the SQLite database persists. See `.env.example`.
+
 ## Requirements
 
 - Python 3.11+
